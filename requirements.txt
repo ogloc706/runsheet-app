@@ -3,3 +3,4 @@ pandas
 pypdf
 reportlab
 fpdf2
+streamlit-sortables
