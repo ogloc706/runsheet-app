@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import re
 import os
+import glob
 import io
 import zipfile
 import pypdf
@@ -69,15 +70,22 @@ def load_google_sheet_tab(sheet_url, tab_name):
     return pd.read_csv(csv_url)
 
 
-def show_paste_help(title, image_path, fallback_steps):
-    """Displays a collapsible screenshot guide if the image exists, or text steps otherwise."""
+def show_paste_help(title, image_prefix, fallback_steps):
+    """Displays all matching screenshots in numerical order, plus text steps."""
     with st.expander(f"📸 Need help finding this in Paste? ({title})", expanded=False):
-        if os.path.exists(image_path):
-            st.image(image_path, use_container_width=True)
         for step in fallback_steps:
             st.markdown(f"- {step}")
-        if not os.path.exists(image_path):
-            st.caption(f"*(Admin tip: Upload a screenshot to `{image_path}` in GitHub to display it here automatically.)*")
+
+        matched_images = []
+        for ext in ("png", "jpg", "jpeg"):
+            matched_images.extend(glob.glob(f"images/{image_prefix}*.{ext}"))
+        matched_images = sorted(matched_images)
+
+        if matched_images:
+            for idx, img_path in enumerate(matched_images, start=1):
+                st.image(img_path, caption=f"Step {idx}", use_container_width=True)
+        else:
+            st.caption(f"*(Admin tip: Upload screenshots named `images/{image_prefix}_1.png`, `images/{image_prefix}_2.png`, etc. to GitHub to display them here automatically.)*")
 
 
 def detect_csv_columns(df):
