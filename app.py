@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import re
+import os
 import io
 import zipfile
 import pypdf
@@ -13,12 +14,18 @@ try:
 except ImportError:
     HAS_SORTABLES = False
 
+# ==========================================
+# CONFIGURATION — PASTE YOUR GOOGLE SHEET LINK HERE
+# ==========================================
+# 1. Create a Google Sheet with tabs named: Wellington, Christchurch, Auckland
+# 2. Share -> General Access -> "Anyone with the link" (Viewer)
+# 3. Paste the full URL between the quotes below:
+GOOGLE_SHEET_URL = "https://docs.google.com/spreadsheets/d/1KqJvpl6Lm-q5XpKPFmpwM6-6c-wxCMjYNVgC9Ro8kpc/edit?usp=sharing"
+
+CITIES = ["Wellington", "Christchurch", "Auckland"]
+
 st.set_page_config(page_title="Run Sheet & Washup Optimizer", layout="wide")
 
-st.title("🚚 Poster Run Sheet & Washup Optimizer")
-st.write("Upload your **Master Territory CSV** once below, then choose **Weekly Run Sheets** or **Washup List Generator**.")
-
-csv_file = st.file_uploader("1. Upload Master Route Plan CSV (used by both tabs)", type=["csv"])
 
 # ==========================================
 # SHARED HELPER FUNCTIONS
@@ -50,6 +57,29 @@ def safe_int(val, default=1):
         return default
 
 
+@st.cache_data(ttl=300)
+def load_google_sheet_tab(sheet_url, tab_name):
+    """Loads a specific tab from a public/link-shared Google Sheet as a DataFrame."""
+    match = re.search(r'/d/([a-zA-Z0-9-_]+)', sheet_url)
+    if not match:
+        raise ValueError("Invalid Google Sheet URL. Make sure it contains '/d/...'")
+    sheet_id = match.group(1)
+    encoded_tab = urllib.parse.quote(tab_name)
+    csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={encoded_tab}"
+    return pd.read_csv(csv_url)
+
+
+def show_paste_help(title, image_path, fallback_steps):
+    """Displays a collapsible screenshot guide if the image exists, or text steps otherwise."""
+    with st.expander(f"📸 Need help finding this in Paste? ({title})", expanded=False):
+        if os.path.exists(image_path):
+            st.image(image_path, use_container_width=True)
+        for step in fallback_steps:
+            st.markdown(f"- {step}")
+        if not os.path.exists(image_path):
+            st.caption(f"*(Admin tip: Upload a screenshot to `{image_path}` in GitHub to display it here automatically.)*")
+
+
 def detect_csv_columns(df):
     code_col = next((c for c in df.columns if str(c).strip().lower() in ['code', 'site code', 'sitecode', 'site_code', 'id']), df.columns[1])
     coding_col = next((c for c in df.columns if str(c).strip().lower() in ['coding', 'code order', 'order', 'sequence', 'rank', 'route']), df.columns[-2])
@@ -71,6 +101,8 @@ def get_mapping_for_pdf(df, pdf_filename, pdf_text):
             pdf_norm = re.sub(r'[^a-z0-9]', ' ', pdf_filename.lower())
 
             if (f"wellington {identifier}" in pdf_norm or
+                f"christchurch {identifier}" in pdf_norm or
+                f"auckland {identifier}" in pdf_norm or
                 f"territory {identifier}" in pdf_norm or
                 f" {identifier} " in f" {pdf_norm} " or
                 t_str.lower() in pdf_filename.lower() or
@@ -297,16 +329,14 @@ def render_reorder_and_editor(blocks_list, key_prefix, show_territory_col=True):
 
     if show_territory_col:
         display_cols = ["Include", "Order", "Territory", "Site", "Posters", "Washup / Maintenance Note"]
-        disabled_cols = ["Order", "Site", "Posters"]
     else:
         display_cols = ["Include", "Order", "Site", "Posters", "Washup / Maintenance Note"]
-        disabled_cols = ["Order", "Site", "Posters"]
 
     edited_df = st.data_editor(
         editor_df[display_cols],
         hide_index=True,
         use_container_width=True,
-        disabled=disabled_cols,
+        disabled=["Order", "Site", "Posters"],
         column_config={
             "Include": st.column_config.CheckboxColumn("Include", default=True),
             "Order": st.column_config.NumberColumn("Order", step=1),
@@ -501,42 +531,111 @@ def build_pdf_from_blocks(blocks, doc_title, enable_trello):
 
 
 # ==========================================
-# TABS UI
+# GUIDED WIZARD UI
 # ==========================================
 
-tab1, tab2 = st.tabs(["📋 Weekly Run Sheets", "🧹 Washup List Generator"])
+st.title("🚚 Poster Run Sheet & Washup Optimizer")
+st.write("Follow the simple steps below to generate route-optimized PDFs for your installers.")
 
 # ------------------------------------------
-# TAB 1: WEEKLY RUN SHEETS
+# STEP 1: CITY & TASK
 # ------------------------------------------
-with tab1:
-    st.subheader("Upload Weekly PDF Run Sheets")
-    pdf_files = st.file_uploader("Choose your PDF run sheet(s)", type=["pdf"], accept_multiple_files=True, key="weekly_pdfs")
-    enable_trello_weekly = st.checkbox("Enable Trello Search Links for Placement Guides (Wellington Beta test)", key="trello_weekly")
+st.markdown("## Step 1: What are you creating today?")
+col_s1, col_s2 = st.columns(2)
+with col_s1:
+    selected_city = st.selectbox("Which city?", CITIES, key="wizard_city")
+with col_s2:
+    selected_task = st.radio(
+        "Which run sheet do you need?",
+        ["📋 Weekly Run Sheets", "🧹 Washup List Generator"],
+        horizontal=True,
+        key="wizard_task"
+    )
 
-    if st.button("🚀 Process & Re-order PDFs", type="primary", key="btn_weekly"):
-        if not csv_file:
-            st.error("Please upload your Master Route CSV file at the top first.")
-        elif not pdf_files:
-            st.error("Please upload at least one PDF file.")
-        else:
+st.divider()
+
+# ------------------------------------------
+# STEP 2: MASTER ROUTE PLAN (ONLINE OR CUSTOM CSV)
+# ------------------------------------------
+st.markdown("## Step 2: Route Plan")
+
+master_df = None
+using_custom_csv = False
+
+if GOOGLE_SHEET_URL.strip():
+    col_r1, col_r2 = st.columns([3, 1])
+    with col_r2:
+        if st.button("🔄 Refresh Route from Google Sheets"):
+            st.cache_data.clear()
+            st.rerun()
+
+    try:
+        master_df = load_google_sheet_tab(GOOGLE_SHEET_URL.strip(), selected_city)
+        with col_r1:
+            st.success(f"✅ Loaded live **{selected_city}** Master Route from Google Sheets (**{len(master_df)} sites**).")
+    except Exception as e:
+        st.error(f"⚠️ Could not load the `{selected_city}` tab from Google Sheets: {str(e)}")
+        st.caption("Check that your Google Sheet is shared as 'Anyone with the link can view' and has a tab named exactly `" + selected_city + "`.")
+
+    with st.expander("⚙️ Optional: Upload a custom route CSV instead (e.g., for an installer's preferred order)"):
+        custom_csv = st.file_uploader("Upload Custom Route CSV", type=["csv"], key="custom_csv_override")
+        if custom_csv:
+            custom_csv.seek(0)
+            master_df = pd.read_csv(custom_csv)
+            using_custom_csv = True
+            st.info(f"📂 Using custom uploaded CSV (**{len(master_df)} sites**) instead of Google Sheets.")
+else:
+    st.info("💡 **Online Google Sheet not connected yet.** Upload your Master Route CSV below (or paste your Google Sheet link into `GOOGLE_SHEET_URL` in `app.py` to make this automatic).")
+    manual_csv = st.file_uploader(f"Upload {selected_city} Master Route Plan CSV", type=["csv"], key="manual_csv_upload")
+    if manual_csv:
+        manual_csv.seek(0)
+        master_df = pd.read_csv(manual_csv)
+        using_custom_csv = True
+
+if master_df is None:
+    st.stop()
+
+st.divider()
+
+# ==========================================
+# BRANCH A: WEEKLY RUN SHEETS
+# ==========================================
+if selected_task == "📋 Weekly Run Sheets":
+    st.markdown("## Step 3: Upload Weekly PDF Run Sheets from Paste")
+    show_paste_help(
+        "Weekly Run Sheet PDFs",
+        "images/paste_weekly_pdf.png",
+        [
+            "Log into **Paste** and go to **Install Instructions**.",
+            f"Select **{selected_city}** and the current week's date.",
+            "Download the PDF run sheet(s) for each territory and upload them below."
+        ]
+    )
+
+    pdf_files = st.file_uploader("Drop your Weekly PDF run sheet(s) here", type=["pdf"], accept_multiple_files=True, key="weekly_pdfs")
+    enable_trello_weekly = st.checkbox("Enable Trello Search Links for Placement Guides", key="trello_weekly")
+
+    if pdf_files:
+        st.divider()
+        st.markdown("## Step 4: Generate & Download")
+        if st.button("🚀 Process & Re-order PDFs", type="primary", key="btn_weekly"):
             with st.spinner("Processing files and optimizing routes..."):
-                csv_file.seek(0)
-                df = pd.read_csv(csv_file)
-
                 zip_buffer = io.BytesIO()
                 processed_count = 0
+                unmatched_sites_all = set()
 
                 with zipfile.ZipFile(zip_buffer, "w") as zf:
                     for pdf_file in pdf_files:
                         try:
                             pdf_text = extract_pdf_text(pdf_file)
-                            csv_mapping = get_mapping_for_pdf(df, pdf_file.name, pdf_text)
+                            csv_mapping = get_mapping_for_pdf(master_df, pdf_file.name, pdf_text)
                             blocks = extract_site_blocks(pdf_text)
 
                             for b in blocks:
-                                _, coding = find_csv_code(b['site_code'], csv_mapping)
+                                matched_code, coding = find_csv_code(b['site_code'], csv_mapping)
                                 b['coding'] = coding
+                                if matched_code is None:
+                                    unmatched_sites_all.add(b['site_code'])
 
                             sorted_blocks = sorted(blocks, key=lambda x: x['coding'])
                             doc_title = f"{pdf_file.name.replace('.pdf', '')} (Optimized Route)"
@@ -547,38 +646,60 @@ with tab1:
                         except Exception as err:
                             st.error(f"❌ Error processing `{pdf_file.name}`: {str(err)}")
 
+                if unmatched_sites_all:
+                    st.warning(
+                        f"⚠️ **New / Unmapped Site(s) Detected:** `{', '.join(sorted(unmatched_sites_all))}`. "
+                        f"These were placed at the end of the run sheet. Add them to your **{selected_city}** Master Route Google Sheet so they route automatically next time."
+                    )
+
                 if processed_count > 0:
                     st.success(f"Successfully processed {processed_count} PDF(s)!")
                     st.download_button(
                         label="📦 Download Optimized PDFs (.zip)",
                         data=zip_buffer.getvalue(),
-                        file_name="Optimized_Run_Sheets.zip",
+                        file_name=f"Optimized_{selected_city}_Run_Sheets.zip",
                         mime="application/zip"
                     )
 
-# ------------------------------------------
-# TAB 2: WASHUP LIST GENERATOR
-# ------------------------------------------
-with tab2:
-    st.subheader("Generate Washup Run Sheet")
-    st.write("Upload the **All-City (or Territory) Instructions PDF** and the **Fulfilment Report CSV** to view washup insights, choose whether to split by territory, and customize your route.")
+# ==========================================
+# BRANCH B: WASHUP LIST GENERATOR
+# ==========================================
+else:
+    st.markdown("## Step 3: Upload Files from Paste")
+    st.write("You need **two files** from Paste: the **Instructions PDF** and the **Fulfilment Report CSV**.")
 
     col_u1, col_u2 = st.columns(2)
     with col_u1:
-        all_city_pdf = st.file_uploader("Upload Instructions PDF (All-City or Single Territory)", type=["pdf"], key="washup_pdf")
+        all_city_pdf = st.file_uploader("1. Upload Instructions PDF (All-City or Single Territory)", type=["pdf"], key="washup_pdf")
+        show_paste_help(
+            "All-City Instructions PDF",
+            "images/paste_all_city_pdf.png",
+            [
+                "Open **Paste** → **Install Instructions**.",
+                f"Select **{selected_city} (All City)** for the current week.",
+                "Export as PDF and upload it here."
+            ]
+        )
     with col_u2:
-        fulfilment_csv = st.file_uploader("Upload Fulfilment Report CSV", type=["csv"], key="washup_fulfilment")
+        fulfilment_csv = st.file_uploader("2. Upload Fulfilment Report CSV", type=["csv"], key="washup_fulfilment")
+        show_paste_help(
+            "Fulfilment Report CSV",
+            "images/paste_fulfilment_csv.png",
+            [
+                "Open **Paste** → **Reports** → **Fulfilment Report**.",
+                f"Filter by **{selected_city}** and the current week.",
+                "Export as CSV and upload it here."
+            ]
+        )
 
     only_csv_sites = st.checkbox(
-        "Only include sites found in the uploaded Route CSV (useful for single-territory or custom installer routes)",
+        "Only include sites found in the active Route Plan (useful when using a single-territory or custom installer CSV)",
         value=False,
         key="washup_only_csv"
     )
 
-    if csv_file and all_city_pdf and fulfilment_csv:
+    if all_city_pdf and fulfilment_csv:
         try:
-            csv_file.seek(0)
-            master_df = pd.read_csv(csv_file)
             all_city_mapping = get_all_city_mapping(master_df)
 
             fulfilment_csv.seek(0)
@@ -603,6 +724,7 @@ with tab2:
                 total_weekly_posters = 0
                 total_washup_posters = 0
                 skipped_out_of_csv = 0
+                unmapped_washup_sites = set()
 
                 for b in all_blocks:
                     terr, coding, is_matched = find_city_site_info(b['site_code'], all_city_mapping)
@@ -619,6 +741,8 @@ with tab2:
                         if (s_base, j['job_id']) not in fulfilled_set
                     ]
                     if unfulfilled_jobs:
+                        if not is_matched:
+                            unmapped_washup_sites.add(b['site_code'])
                         site_washup_posters = sum(safe_int(j['qty']) for j in unfulfilled_jobs)
                         total_washup_posters += site_washup_posters
                         washup_blocks.append({
@@ -634,11 +758,20 @@ with tab2:
                 washup_blocks.sort(key=lambda x: (x['territory'], x['coding']))
 
                 if only_csv_sites and skipped_out_of_csv > 0:
-                    st.info(f"🔎 Filtered to your uploaded Route CSV: ignored **{skipped_out_of_csv}** site(s) from the PDF that were not in the CSV.")
+                    st.info(f"🔎 Filtered to your active Route Plan: ignored **{skipped_out_of_csv}** site(s) from the PDF that were not in the route.")
+
+                if unmapped_washup_sites and not only_csv_sites:
+                    st.warning(
+                        f"⚠️ **New / Unmapped Site(s) Detected:** `{', '.join(sorted(unmapped_washup_sites))}`. "
+                        f"These have been placed under **Unassigned**. Add them to your **{selected_city}** Master Route Google Sheet so they route automatically next time."
+                    )
+
+                st.divider()
 
                 # ------------------------------------------
                 # WASHUP INSIGHTS DASHBOARD
                 # ------------------------------------------
+                st.markdown("## Step 4: Review Insights, Reorder & Export")
                 st.markdown("### 📊 Washup Insights")
                 washup_pct = (total_washup_posters / total_weekly_posters * 100) if total_weekly_posters > 0 else 0.0
 
@@ -668,12 +801,9 @@ with tab2:
 
                     st.divider()
 
-                    # ------------------------------------------
-                    # STEP 1: DECIDE SPLIT BEFORE REORDERING
-                    # ------------------------------------------
-                    st.markdown("### 1. Choose How to Split This Washup Run")
+                    st.markdown("### How will this washup run be split?")
                     run_mode = st.radio(
-                        "Will one installer do the whole city, or are you splitting by territory?",
+                        "Choose Single Combined Run (1 installer) or Split by Territory (2+ installers):",
                         ["Single Combined Run (1 Installer)", "Split by Territory (2+ Installers)"],
                         horizontal=True,
                         key="washup_run_mode"
@@ -681,10 +811,7 @@ with tab2:
 
                     base_name = all_city_pdf.name.replace(".pdf", "")
 
-                    # ------------------------------------------
-                    # STEP 2: REORDER & ADD NOTES
-                    # ------------------------------------------
-                    st.markdown("### 2. Reorder Sites & Add Maintenance Notes")
+                    st.markdown("### Reorder Sites & Add Maintenance Notes")
 
                     if run_mode.startswith("Single"):
                         final_blocks = render_reorder_and_editor(
@@ -758,5 +885,3 @@ with tab2:
 
         except Exception as e:
             st.error(f"❌ Error building washup list: {str(e)}")
-    else:
-        st.info("Upload your **Master Route CSV** (at the top), **Instructions PDF**, and **Fulfilment Report CSV** to view insights and build your washup list.")
