@@ -116,15 +116,17 @@ def find_csv_code(raw_code, csv_mapping):
 
 
 def find_city_site_info(raw_code, all_city_mapping):
+    """Returns (territory, order_val, is_matched)"""
     raw_code = raw_code.strip()
     if raw_code in all_city_mapping:
-        return all_city_mapping[raw_code]
-    for csv_c, info in all_city_mapping.items():
+        terr, order_val = all_city_mapping[raw_code]
+        return (terr, order_val, True)
+    for csv_c, (terr, order_val) in all_city_mapping.items():
         if csv_c.replace(" ", "").upper() == raw_code.replace(" ", "").upper():
-            return info
+            return (terr, order_val, True)
         if raw_code.split()[0].upper() == csv_c.split()[0].upper():
-            return info
-    return ("Unassigned", 9999.0)
+            return (terr, order_val, True)
+    return ("Unassigned", 9999.0, False)
 
 
 def parse_job_block(lines):
@@ -559,13 +561,19 @@ with tab1:
 # ------------------------------------------
 with tab2:
     st.subheader("Generate Washup Run Sheet")
-    st.write("Upload the **All-City Instructions PDF** and the **Fulfilment Report CSV** to view washup insights, choose whether to split by territory, and customize your route.")
+    st.write("Upload the **All-City (or Territory) Instructions PDF** and the **Fulfilment Report CSV** to view washup insights, choose whether to split by territory, and customize your route.")
 
     col_u1, col_u2 = st.columns(2)
     with col_u1:
-        all_city_pdf = st.file_uploader("Upload All-City Instructions PDF", type=["pdf"], key="washup_pdf")
+        all_city_pdf = st.file_uploader("Upload Instructions PDF (All-City or Single Territory)", type=["pdf"], key="washup_pdf")
     with col_u2:
         fulfilment_csv = st.file_uploader("Upload Fulfilment Report CSV", type=["csv"], key="washup_fulfilment")
+
+    only_csv_sites = st.checkbox(
+        "Only include sites found in the uploaded Route CSV (useful for single-territory or custom installer routes)",
+        value=False,
+        key="washup_only_csv"
+    )
 
     if csv_file and all_city_pdf and fulfilment_csv:
         try:
@@ -594,8 +602,14 @@ with tab2:
                 washup_blocks = []
                 total_weekly_posters = 0
                 total_washup_posters = 0
+                skipped_out_of_csv = 0
 
                 for b in all_blocks:
+                    terr, coding, is_matched = find_city_site_info(b['site_code'], all_city_mapping)
+                    if only_csv_sites and not is_matched:
+                        skipped_out_of_csv += 1
+                        continue
+
                     s_base = b['site_code'].split()[0].upper()
                     for j in b['jobs']:
                         total_weekly_posters += safe_int(j['qty'])
@@ -605,7 +619,6 @@ with tab2:
                         if (s_base, j['job_id']) not in fulfilled_set
                     ]
                     if unfulfilled_jobs:
-                        terr, coding = find_city_site_info(b['site_code'], all_city_mapping)
                         site_washup_posters = sum(safe_int(j['qty']) for j in unfulfilled_jobs)
                         total_washup_posters += site_washup_posters
                         washup_blocks.append({
@@ -620,6 +633,9 @@ with tab2:
 
                 washup_blocks.sort(key=lambda x: (x['territory'], x['coding']))
 
+                if only_csv_sites and skipped_out_of_csv > 0:
+                    st.info(f"🔎 Filtered to your uploaded Route CSV: ignored **{skipped_out_of_csv}** site(s) from the PDF that were not in the CSV.")
+
                 # ------------------------------------------
                 # WASHUP INSIGHTS DASHBOARD
                 # ------------------------------------------
@@ -633,7 +649,6 @@ with tab2:
                 m4.metric("Washup Sites", f"{len(washup_blocks)}")
 
                 if washup_blocks:
-                    # Territory breakdown table
                     terr_summary = {}
                     for wb in washup_blocks:
                         t = wb['territory']
@@ -744,4 +759,4 @@ with tab2:
         except Exception as e:
             st.error(f"❌ Error building washup list: {str(e)}")
     else:
-        st.info("Upload your **Master Route CSV** (at the top), **All-City Instructions PDF**, and **Fulfilment Report CSV** to view insights and build your washup list.")
+        st.info("Upload your **Master Route CSV** (at the top), **Instructions PDF**, and **Fulfilment Report CSV** to view insights and build your washup list.")
