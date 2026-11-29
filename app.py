@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 import re
 import os
-import glob
 import io
 import zipfile
 import pypdf
@@ -68,6 +67,7 @@ def load_google_sheet_tab(sheet_url, tab_name):
     encoded_tab = urllib.parse.quote(tab_name)
     csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={encoded_tab}"
     return pd.read_csv(csv_url)
+
 
 def show_paste_help(title, image_prefix, fallback_steps):
     """Displays all matching screenshots in order (case-insensitive), plus text steps."""
@@ -614,7 +614,7 @@ if selected_task == "📋 Weekly Run Sheets":
     st.markdown("## Step 3: Upload Weekly PDF Run Sheets from Paste")
     show_paste_help(
         "Weekly Run Sheet PDFs",
-        "images/paste_weekly_pdf.png",
+        "paste_pdf",
         [
             "Log into **Paste** and go to **Install Instructions**.",
             f"Select **{selected_city}** and the current week's date.",
@@ -682,8 +682,8 @@ else:
     with col_u1:
         all_city_pdf = st.file_uploader("1. Upload Instructions PDF (All-City or Single Territory)", type=["pdf"], key="washup_pdf")
         show_paste_help(
-            "All-City Instructions PDF",
-            "images/paste_all_city_pdf.png",
+            "Instructions PDF",
+            "paste_pdf",
             [
                 "Open **Paste** → **Install Instructions**.",
                 f"Select **{selected_city} (All City)** for the current week.",
@@ -694,7 +694,7 @@ else:
         fulfilment_csv = st.file_uploader("2. Upload Fulfilment Report CSV", type=["csv"], key="washup_fulfilment")
         show_paste_help(
             "Fulfilment Report CSV",
-            "images/paste_fulfilment_csv.png",
+            "paste_fulfilment",
             [
                 "Open **Paste** → **Reports** → **Fulfilment Report**.",
                 f"Filter by **{selected_city}** and the current week.",
