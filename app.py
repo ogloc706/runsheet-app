@@ -43,6 +43,13 @@ def clean_txt(s):
     return s.encode('latin-1', 'replace').decode('latin-1')
 
 
+def safe_int(val, default=1):
+    try:
+        return int(str(val).strip())
+    except (ValueError, TypeError):
+        return default
+
+
 def detect_csv_columns(df):
     code_col = next((c for c in df.columns if str(c).strip().lower() in ['code', 'site code', 'sitecode', 'site_code', 'id']), df.columns[1])
     coding_col = next((c for c in df.columns if str(c).strip().lower() in ['coding', 'code order', 'order', 'sequence', 'rank', 'route']), df.columns[-2])
@@ -242,6 +249,87 @@ def normalize_job_id(code_str):
     return m.group(1) if m else s
 
 
+def render_reorder_and_editor(blocks_list, key_prefix, show_territory_col=True):
+    """Renders drag-and-drop + editable notes table for a list of blocks and returns the edited final blocks."""
+    ordered_blocks = blocks_list
+
+    if HAS_SORTABLES:
+        with st.expander("✋ Drag & Drop to Reorder Sites (Click & Hold)", expanded=True):
+            st.caption("Grab any site below and drag it to a new position. Sequence numbers update automatically.")
+            label_to_block = {}
+            sortable_labels = []
+            for idx, wb in enumerate(blocks_list):
+                poster_cnt = sum(safe_int(j['qty']) for j in wb['jobs'])
+                if show_territory_col:
+                    label = f"[{wb['territory']}] {wb['site_header']} ({poster_cnt} posters)"
+                else:
+                    label = f"{wb['site_header']} ({poster_cnt} posters)"
+                if label in label_to_block:
+                    label = f"{label} #{idx+1}"
+                label_to_block[label] = wb
+                sortable_labels.append(label)
+
+            sorted_labels = sort_items(sortable_labels, direction="vertical", key=f"sort_{key_prefix}")
+            ordered_blocks = [label_to_block[lbl] for lbl in sorted_labels]
+    else:
+        st.info("💡 Add `streamlit-sortables` to `requirements.txt` to enable drag-and-drop reordering.")
+
+    st.caption("Uncheck **Include** to skip a site, or type a **Washup / Maintenance Note** to highlight it on the PDF.")
+
+    editor_rows = []
+    for idx, wb in enumerate(ordered_blocks, start=1):
+        poster_cnt = sum(safe_int(j['qty']) for j in wb['jobs'])
+        row_data = {
+            "Include": True,
+            "Order": idx,
+            "Site": wb['site_header'],
+            "Posters": poster_cnt,
+            "Washup / Maintenance Note": "",
+            "_block_idx": idx - 1
+        }
+        if show_territory_col:
+            row_data["Territory"] = wb['territory']
+        editor_rows.append(row_data)
+
+    editor_df = pd.DataFrame(editor_rows)
+
+    if show_territory_col:
+        display_cols = ["Include", "Order", "Territory", "Site", "Posters", "Washup / Maintenance Note"]
+        disabled_cols = ["Order", "Site", "Posters"]
+    else:
+        display_cols = ["Include", "Order", "Site", "Posters", "Washup / Maintenance Note"]
+        disabled_cols = ["Order", "Site", "Posters"]
+
+    edited_df = st.data_editor(
+        editor_df[display_cols],
+        hide_index=True,
+        use_container_width=True,
+        disabled=disabled_cols,
+        column_config={
+            "Include": st.column_config.CheckboxColumn("Include", default=True),
+            "Order": st.column_config.NumberColumn("Order", step=1),
+            "Territory": st.column_config.TextColumn("Territory"),
+            "Site": st.column_config.TextColumn("Site"),
+            "Posters": st.column_config.NumberColumn("Posters"),
+            "Washup / Maintenance Note": st.column_config.TextColumn("Washup / Maintenance Note", width="large")
+        },
+        key=f"editor_{key_prefix}"
+    )
+
+    edited_df["_block_idx"] = editor_df["_block_idx"].values
+    included_df = edited_df[edited_df["Include"] == True].copy().sort_values(by=["Order"])
+
+    final_blocks = []
+    for _, row in included_df.iterrows():
+        orig = ordered_blocks[int(row["_block_idx"])].copy()
+        if show_territory_col and "Territory" in row:
+            orig['territory'] = str(row["Territory"]).strip()
+        orig['washup_note'] = str(row["Washup / Maintenance Note"]).strip() if pd.notna(row["Washup / Maintenance Note"]) else ""
+        final_blocks.append(orig)
+
+    return final_blocks
+
+
 # ==========================================
 # PDF GENERATOR CLASS
 # ==========================================
@@ -336,8 +424,8 @@ class CompactRunSheetFPDF(FPDF):
         self.cell(0, 6, f" {clean_txt(site_header)}", fill=True, ln=1)
 
         if washup_note:
-            self.set_fill_color(254, 243, 199) # Soft amber highlight
-            self.set_text_color(146, 64, 14)   # Dark amber text
+            self.set_fill_color(254, 243, 199)
+            self.set_text_color(146, 64, 14)
             self.set_font("Helvetica", "B", 8.5)
             self.cell(0, 5, f" [WASHUP / MAINT NOTE]: {clean_txt(washup_note)}", fill=True, ln=1)
 
@@ -471,7 +559,7 @@ with tab1:
 # ------------------------------------------
 with tab2:
     st.subheader("Generate Washup Run Sheet")
-    st.write("Upload the **All-City Instructions PDF** and the **Fulfilment Report CSV**. The app will subtract completed jobs, auto-route the remaining sites, and let you drag-and-drop to reorder or add maintenance notes before exporting.")
+    st.write("Upload the **All-City Instructions PDF** and the **Fulfilment Report CSV** to view washup insights, choose whether to split by territory, and customize your route.")
 
     col_u1, col_u2 = st.columns(2)
     with col_u1:
@@ -488,14 +576,12 @@ with tab2:
             fulfilment_csv.seek(0)
             ful_df = pd.read_csv(fulfilment_csv)
 
-            # Detect Site code & Line Item Code columns in Fulfilment CSV
             ful_site_col = next((c for c in ful_df.columns if str(c).strip().lower() in ['site code', 'sitecode', 'site_code', 'code']), None)
             ful_item_col = next((c for c in ful_df.columns if str(c).strip().lower() in ['line item code', 'line_item_code', 'job id', 'job_id']), None)
 
             if not ful_site_col or not ful_item_col:
                 st.error(f"Could not find 'Site code' or 'Line Item Code' columns in the Fulfilment CSV. Found columns: {list(ful_df.columns)}")
             else:
-                # Build fulfilled lookup set using normalized base site code + clean job ID
                 fulfilled_set = set()
                 for _, row in ful_df.iterrows():
                     s_base = str(row[ful_site_col]).strip().split()[0].upper()
@@ -506,122 +592,98 @@ with tab2:
                 all_blocks = extract_site_blocks(pdf_text)
 
                 washup_blocks = []
-                total_jobs_in_pdf = 0
-                remaining_jobs_count = 0
+                total_weekly_posters = 0
+                total_washup_posters = 0
 
                 for b in all_blocks:
                     s_base = b['site_code'].split()[0].upper()
-                    total_jobs_in_pdf += len(b['jobs'])
+                    for j in b['jobs']:
+                        total_weekly_posters += safe_int(j['qty'])
+
                     unfulfilled_jobs = [
                         j for j in b['jobs']
                         if (s_base, j['job_id']) not in fulfilled_set
                     ]
                     if unfulfilled_jobs:
                         terr, coding = find_city_site_info(b['site_code'], all_city_mapping)
-                        remaining_jobs_count += len(unfulfilled_jobs)
+                        site_washup_posters = sum(safe_int(j['qty']) for j in unfulfilled_jobs)
+                        total_washup_posters += site_washup_posters
                         washup_blocks.append({
                             'site_code': b['site_code'],
                             'site_header': b['site_header'],
                             'sub_str': b['sub_str'],
                             'jobs': unfulfilled_jobs,
                             'territory': terr,
-                            'coding': coding
+                            'coding': coding,
+                            'poster_count': site_washup_posters
                         })
 
-                # Sort sequentially by Territory, then Route Coding
                 washup_blocks.sort(key=lambda x: (x['territory'], x['coding']))
 
-                st.success(f"Found **{len(washup_blocks)} washup sites** ({remaining_jobs_count} remaining jobs out of {total_jobs_in_pdf} scheduled).")
+                # ------------------------------------------
+                # WASHUP INSIGHTS DASHBOARD
+                # ------------------------------------------
+                st.markdown("### 📊 Washup Insights")
+                washup_pct = (total_washup_posters / total_weekly_posters * 100) if total_weekly_posters > 0 else 0.0
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Washup Posters", f"{total_washup_posters}")
+                m2.metric("% of Weekly Posters", f"{washup_pct:.1f}%")
+                m3.metric("Total Weekly Posters", f"{total_weekly_posters}")
+                m4.metric("Washup Sites", f"{len(washup_blocks)}")
 
                 if washup_blocks:
-                    # ------------------------------------------
-                    # STEP 1: DRAG & DROP REORDERING
-                    # ------------------------------------------
-                    ordered_blocks = washup_blocks
+                    # Territory breakdown table
+                    terr_summary = {}
+                    for wb in washup_blocks:
+                        t = wb['territory']
+                        if t not in terr_summary:
+                            terr_summary[t] = {"Territory": t, "Sites": 0, "Posters": 0}
+                        terr_summary[t]["Sites"] += 1
+                        terr_summary[t]["Posters"] += wb['poster_count']
 
-                    if HAS_SORTABLES:
-                        with st.expander("✋ Step 1: Drag & Drop to Reorder Sites (Click & Hold)", expanded=True):
-                            st.caption("Grab any site below and drag it to a new position. The sequence numbers in the table below will automatically update.")
-                            label_to_block = {}
-                            sortable_labels = []
-                            for idx, wb in enumerate(washup_blocks):
-                                label = f"[{wb['territory']}] {wb['site_header']} ({len(wb['jobs'])} jobs)"
-                                # Guarantee unique label in case of duplicate headers
-                                if label in label_to_block:
-                                    label = f"{label} #{idx+1}"
-                                label_to_block[label] = wb
-                                sortable_labels.append(label)
+                    summary_rows = []
+                    for t in sorted(terr_summary.keys()):
+                        row = terr_summary[t]
+                        share = (row["Posters"] / total_washup_posters * 100) if total_washup_posters > 0 else 0.0
+                        row["% of Washup"] = f"{share:.1f}%"
+                        summary_rows.append(row)
 
-                            sorted_labels = sort_items(sortable_labels, direction="vertical")
-                            ordered_blocks = [label_to_block[lbl] for lbl in sorted_labels]
-                    else:
-                        st.info("💡 To enable click-and-hold drag & drop reordering, add `streamlit-sortables` to your `requirements.txt` file on GitHub.")
+                    st.dataframe(pd.DataFrame(summary_rows), hide_index=True, use_container_width=True)
+
+                    st.divider()
 
                     # ------------------------------------------
-                    # STEP 2: NOTES, SKIP SITES & TERRITORY OVERRIDES
+                    # STEP 1: DECIDE SPLIT BEFORE REORDERING
                     # ------------------------------------------
-                    st.markdown("### Step 2: Add Notes, Skip Sites, or Reassign Territories")
-                    st.caption("Sequence numbers update automatically from your drag-and-drop order above. You can also uncheck **Include** to skip a site or add a **Washup / Maintenance Note**.")
-
-                    editor_rows = []
-                    for idx, wb in enumerate(ordered_blocks, start=1):
-                        editor_rows.append({
-                            "Include": True,
-                            "Order": idx,
-                            "Territory": wb['territory'],
-                            "Site": wb['site_header'],
-                            "Jobs": len(wb['jobs']),
-                            "Washup / Maintenance Note": "",
-                            "_block_idx": idx - 1
-                        })
-
-                    editor_df = pd.DataFrame(editor_rows)
-
-                    edited_df = st.data_editor(
-                        editor_df.drop(columns=["_block_idx"]),
-                        hide_index=True,
-                        use_container_width=True,
-                        disabled=["Order", "Site", "Jobs"],
-                        column_config={
-                            "Include": st.column_config.CheckboxColumn("Include", default=True),
-                            "Order": st.column_config.NumberColumn("Order", step=1),
-                            "Territory": st.column_config.TextColumn("Territory"),
-                            "Site": st.column_config.TextColumn("Site"),
-                            "Jobs": st.column_config.NumberColumn("Jobs"),
-                            "Washup / Maintenance Note": st.column_config.TextColumn("Washup / Maintenance Note", width="large")
-                        },
-                        key="washup_editor"
+                    st.markdown("### 1. Choose How to Split This Washup Run")
+                    run_mode = st.radio(
+                        "Will one installer do the whole city, or are you splitting by territory?",
+                        ["Single Combined Run (1 Installer)", "Split by Territory (2+ Installers)"],
+                        horizontal=True,
+                        key="washup_run_mode"
                     )
 
-                    col_opt1, col_opt2 = st.columns(2)
-                    with col_opt1:
-                        export_mode = st.radio(
-                            "Export Format",
-                            ["Single Combined PDF (1 Installer)", "Split by Territory (.zip for 2+ Installers)"],
-                            horizontal=True
+                    base_name = all_city_pdf.name.replace(".pdf", "")
+
+                    # ------------------------------------------
+                    # STEP 2: REORDER & ADD NOTES
+                    # ------------------------------------------
+                    st.markdown("### 2. Reorder Sites & Add Maintenance Notes")
+
+                    if run_mode.startswith("Single"):
+                        final_blocks = render_reorder_and_editor(
+                            washup_blocks,
+                            key_prefix="combined",
+                            show_territory_col=True
                         )
-                    with col_opt2:
-                        enable_trello_washup = st.checkbox("Enable Trello Search Links for Placement Guides", key="trello_washup")
 
-                    if st.button("🧹 Generate Washup PDF", type="primary", key="btn_washup"):
-                        edited_df["_block_idx"] = editor_df["_block_idx"].values
-                        included_df = edited_df[edited_df["Include"] == True].copy()
+                        enable_trello_washup = st.checkbox("Enable Trello Search Links for Placement Guides", key="trello_washup_single")
 
-                        if included_df.empty:
-                            st.warning("No sites selected. Please check at least one site.")
-                        else:
-                            included_df = included_df.sort_values(by=["Order"])
-
-                            final_blocks = []
-                            for _, row in included_df.iterrows():
-                                orig = ordered_blocks[int(row["_block_idx"])].copy()
-                                orig['territory'] = str(row["Territory"]).strip()
-                                orig['washup_note'] = str(row["Washup / Maintenance Note"]).strip() if pd.notna(row["Washup / Maintenance Note"]) else ""
-                                final_blocks.append(orig)
-
-                            base_name = all_city_pdf.name.replace(".pdf", "")
-
-                            if export_mode.startswith("Single"):
+                        if st.button("🧹 Generate Combined Washup PDF", type="primary", key="btn_washup_single"):
+                            if not final_blocks:
+                                st.warning("No sites selected. Please check at least one site.")
+                            else:
                                 pdf_bytes = build_pdf_from_blocks(
                                     final_blocks,
                                     f"Washup List - {base_name}",
@@ -633,12 +695,35 @@ with tab2:
                                     file_name=f"Washup_{base_name}.pdf",
                                     mime="application/pdf"
                                 )
+                    else:
+                        territories = sorted(list(set(wb['territory'] for wb in washup_blocks)))
+                        tab_labels = [
+                            f"{t} ({sum(wb['poster_count'] for wb in washup_blocks if wb['territory'] == t)} posters)"
+                            for t in territories
+                        ]
+                        terr_tabs = st.tabs(tab_labels)
+                        territory_final_blocks = {}
+
+                        for idx, t in enumerate(territories):
+                            with terr_tabs[idx]:
+                                t_blocks = [wb for wb in washup_blocks if wb['territory'] == t]
+                                safe_key = re.sub(r'[^A-Za-z0-9_]', '_', t)
+                                territory_final_blocks[t] = render_reorder_and_editor(
+                                    t_blocks,
+                                    key_prefix=f"terr_{safe_key}",
+                                    show_territory_col=False
+                                )
+
+                        enable_trello_washup = st.checkbox("Enable Trello Search Links for Placement Guides", key="trello_washup_split")
+
+                        if st.button("🧹 Generate Split Washup PDFs (.zip)", type="primary", key="btn_washup_split"):
+                            non_empty = {t: blks for t, blks in territory_final_blocks.items() if blks}
+                            if not non_empty:
+                                st.warning("No sites selected across any territory.")
                             else:
                                 zip_buf = io.BytesIO()
-                                territories = sorted(list(set(b['territory'] for b in final_blocks)))
                                 with zipfile.ZipFile(zip_buf, "w") as zf:
-                                    for t in territories:
-                                        t_blocks = [b for b in final_blocks if b['territory'] == t]
+                                    for t, t_blocks in non_empty.items():
                                         safe_t = re.sub(r'[^A-Za-z0-9_-]', '_', t)
                                         pdf_bytes = build_pdf_from_blocks(
                                             t_blocks,
@@ -653,7 +738,10 @@ with tab2:
                                     file_name=f"Washup_Split_{base_name}.zip",
                                     mime="application/zip"
                                 )
+                else:
+                    st.info("🎉 100% of scheduled posters are already fulfilled—no washup needed!")
+
         except Exception as e:
             st.error(f"❌ Error building washup list: {str(e)}")
     else:
-        st.info("Upload your **Master Route CSV** (at the top), **All-City Instructions PDF**, and **Fulfilment Report CSV** to preview and edit your washup list.")
+        st.info("Upload your **Master Route CSV** (at the top), **All-City Instructions PDF**, and **Fulfilment Report CSV** to view insights and build your washup list.")
