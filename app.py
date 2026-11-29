@@ -401,7 +401,7 @@ def build_pdf_from_blocks(blocks, doc_title, enable_trello):
     out_data = pdf.output(dest="S")
     if isinstance(out_data, str):
         out_data = out_data.encode("latin1")
-    return out_data
+    return bytes(out_data)
 
 
 # ==========================================
