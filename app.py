@@ -7,6 +7,12 @@ import pypdf
 import urllib.parse
 from fpdf import FPDF
 
+try:
+    from streamlit_sortables import sort_items
+    HAS_SORTABLES = True
+except ImportError:
+    HAS_SORTABLES = False
+
 st.set_page_config(page_title="Run Sheet & Washup Optimizer", layout="wide")
 
 st.title("🚚 Poster Run Sheet & Washup Optimizer")
@@ -400,7 +406,7 @@ def build_pdf_from_blocks(blocks, doc_title, enable_trello):
         )
     out_data = pdf.output(dest="S")
     if isinstance(out_data, str):
-        out_data = out_data.encode("latin1")
+        return out_data.encode("latin1")
     return bytes(out_data)
 
 
@@ -465,7 +471,7 @@ with tab1:
 # ------------------------------------------
 with tab2:
     st.subheader("Generate Washup Run Sheet")
-    st.write("Upload the **All-City Instructions PDF** and the **Fulfilment Report CSV**. The app will subtract completed jobs, auto-route the remaining sites, and let you manually adjust the order or add maintenance notes before exporting.")
+    st.write("Upload the **All-City Instructions PDF** and the **Fulfilment Report CSV**. The app will subtract completed jobs, auto-route the remaining sites, and let you drag-and-drop to reorder or add maintenance notes before exporting.")
 
     col_u1, col_u2 = st.columns(2)
     with col_u1:
@@ -528,11 +534,37 @@ with tab2:
                 st.success(f"Found **{len(washup_blocks)} washup sites** ({remaining_jobs_count} remaining jobs out of {total_jobs_in_pdf} scheduled).")
 
                 if washup_blocks:
-                    st.markdown("### Review & Override Route Order")
-                    st.caption("Edit the **Order** numbers to re-sequence sites, uncheck **Include** to skip a site, reassign **Territory**, or add a **Washup / Maintenance Note**.")
+                    # ------------------------------------------
+                    # STEP 1: DRAG & DROP REORDERING
+                    # ------------------------------------------
+                    ordered_blocks = washup_blocks
+
+                    if HAS_SORTABLES:
+                        with st.expander("✋ Step 1: Drag & Drop to Reorder Sites (Click & Hold)", expanded=True):
+                            st.caption("Grab any site below and drag it to a new position. The sequence numbers in the table below will automatically update.")
+                            label_to_block = {}
+                            sortable_labels = []
+                            for idx, wb in enumerate(washup_blocks):
+                                label = f"[{wb['territory']}] {wb['site_header']} ({len(wb['jobs'])} jobs)"
+                                # Guarantee unique label in case of duplicate headers
+                                if label in label_to_block:
+                                    label = f"{label} #{idx+1}"
+                                label_to_block[label] = wb
+                                sortable_labels.append(label)
+
+                            sorted_labels = sort_items(sortable_labels, direction="vertical")
+                            ordered_blocks = [label_to_block[lbl] for lbl in sorted_labels]
+                    else:
+                        st.info("💡 To enable click-and-hold drag & drop reordering, add `streamlit-sortables` to your `requirements.txt` file on GitHub.")
+
+                    # ------------------------------------------
+                    # STEP 2: NOTES, SKIP SITES & TERRITORY OVERRIDES
+                    # ------------------------------------------
+                    st.markdown("### Step 2: Add Notes, Skip Sites, or Reassign Territories")
+                    st.caption("Sequence numbers update automatically from your drag-and-drop order above. You can also uncheck **Include** to skip a site or add a **Washup / Maintenance Note**.")
 
                     editor_rows = []
-                    for idx, wb in enumerate(washup_blocks, start=1):
+                    for idx, wb in enumerate(ordered_blocks, start=1):
                         editor_rows.append({
                             "Include": True,
                             "Order": idx,
@@ -549,7 +581,7 @@ with tab2:
                         editor_df.drop(columns=["_block_idx"]),
                         hide_index=True,
                         use_container_width=True,
-                        disabled=["Site", "Jobs"],
+                        disabled=["Order", "Site", "Jobs"],
                         column_config={
                             "Include": st.column_config.CheckboxColumn("Include", default=True),
                             "Order": st.column_config.NumberColumn("Order", step=1),
@@ -572,7 +604,6 @@ with tab2:
                         enable_trello_washup = st.checkbox("Enable Trello Search Links for Placement Guides", key="trello_washup")
 
                     if st.button("🧹 Generate Washup PDF", type="primary", key="btn_washup"):
-                        # Re-attach original block index and filter included rows
                         edited_df["_block_idx"] = editor_df["_block_idx"].values
                         included_df = edited_df[edited_df["Include"] == True].copy()
 
@@ -583,7 +614,7 @@ with tab2:
 
                             final_blocks = []
                             for _, row in included_df.iterrows():
-                                orig = washup_blocks[int(row["_block_idx"])].copy()
+                                orig = ordered_blocks[int(row["_block_idx"])].copy()
                                 orig['territory'] = str(row["Territory"]).strip()
                                 orig['washup_note'] = str(row["Washup / Maintenance Note"]).strip() if pd.notna(row["Washup / Maintenance Note"]) else ""
                                 final_blocks.append(orig)
