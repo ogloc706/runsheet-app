@@ -69,16 +69,18 @@ def load_google_sheet_tab(sheet_url, tab_name):
     csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={encoded_tab}"
     return pd.read_csv(csv_url)
 
-
 def show_paste_help(title, image_prefix, fallback_steps):
-    """Displays all matching screenshots in numerical order, plus text steps."""
+    """Displays all matching screenshots in order (case-insensitive), plus text steps."""
     with st.expander(f"📸 Need help finding this in Paste? ({title})", expanded=False):
         for step in fallback_steps:
             st.markdown(f"- {step}")
 
         matched_images = []
-        for ext in ("png", "jpg", "jpeg"):
-            matched_images.extend(glob.glob(f"images/{image_prefix}*.{ext}"))
+        if os.path.isdir("images"):
+            for fname in os.listdir("images"):
+                lower_name = fname.lower()
+                if lower_name.startswith(image_prefix.lower()) and lower_name.endswith((".png", ".jpg", ".jpeg")):
+                    matched_images.append(os.path.join("images", fname))
         matched_images = sorted(matched_images)
 
         if matched_images:
