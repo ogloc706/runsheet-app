@@ -57,6 +57,13 @@ def safe_int(val, default=1):
         return default
 
 
+def is_a0_or_super_a0(job):
+    """Returns True if the job is an A0 or Super A0 poster."""
+    size_l = str(job.get('size', '')).lower()
+    media_l = str(job.get('media', '')).lower()
+    return ('a0' in size_l or 'super' in size_l or 'a0' in media_l or 'super' in media_l)
+
+
 @st.cache_data(ttl=300)
 def load_google_sheet_tab(sheet_url, tab_name):
     """Loads a specific tab from a public/link-shared Google Sheet as a DataFrame."""
@@ -188,7 +195,7 @@ def parse_job_block(lines):
 
     for l in lines[1:]:
         l_str = l.strip()
-        action_match = re.match(r'^(install|maintain)(.*)', l_str, re.IGNORECASE)
+        action_match = re.match(r'^(install|maintain|replace)(.*)', l_str, re.IGNORECASE)
 
         if l_str.lower().startswith("media:"):
             media = l_str
@@ -239,6 +246,7 @@ def extract_site_blocks(pdf_text):
     """Parses raw PDF text into structured site dictionaries with parsed job lists."""
     lines = pdf_text.strip().split('\n')
     headers_found = []
+    # Supports commas and multiple parentheses like WLG0218.3 (SUP, Right) and WLG0197 (SUP) (LED)
     line_start_site_pattern = re.compile(r'^(?:\|\s*)?\b((?:WLG|PB|AL|CHCK|CHC|AKK|AK)\d+[\d\.]*(?:\s*\([^)]+\))*)\s*-')
     job_id_pattern = re.compile(r'^[QIqi]?[A-Z]{2,4}\d{5,8}')
 
@@ -389,6 +397,57 @@ class CompactRunSheetFPDF(FPDF):
             self.cell(0, 7, f"{self.doc_title}", ln=1)
             self.ln(2)
 
+    def draw_washup_summary(self, blocks):
+        """Draws an at-a-glance site count and Lead/Size/Qty table at the top of Washup PDFs."""
+        total_sites = len(blocks)
+        total_posters = sum(safe_int(j['qty']) for b in blocks for j in b['jobs'])
+
+        # Summary header bar
+        self.set_fill_color(241, 245, 249)
+        self.set_draw_color(203, 213, 225)
+        self.set_text_color(15, 23, 42)
+        self.set_font("Helvetica", "B", 9.5)
+        self.cell(0, 6.5, f" AT A GLANCE:   Total Sites: {total_sites}    |    Total Posters: {total_posters}", border=1, fill=True, ln=1)
+        self.ln(1.5)
+
+        # Aggregate by (Lead, Size)
+        totals = {}
+        for b in blocks:
+            for j in b['jobs']:
+                lead = clean_txt(j['title']).strip() or "Unnamed Campaign"
+                size = clean_txt(j['size']).strip() or "-"
+                key = (lead, size)
+                totals[key] = totals.get(key, 0) + safe_int(j['qty'])
+
+        if totals:
+            col_w = [130, 40, 20]
+            self.set_fill_color(30, 41, 59)
+            self.set_text_color(255, 255, 255)
+            self.set_font("Helvetica", "B", 8)
+            self.cell(col_w[0], 5, " LEAD / CAMPAIGN", border=1, fill=True)
+            self.cell(col_w[1], 5, " SIZE", border=1, fill=True)
+            self.cell(col_w[2], 5, "QTY", border=1, fill=True, align="C")
+            self.ln()
+
+            self.set_font("Helvetica", "", 8)
+            self.set_draw_color(226, 232, 240)
+            self.set_text_color(30, 41, 59)
+
+            for idx, ((lead, size), qty) in enumerate(sorted(totals.items(), key=lambda x: (x[0][0].lower(), x[0][1].lower()))):
+                if self.get_y() > 268:
+                    self.add_page()
+                fill_row = (idx % 2 == 1)
+                self.set_fill_color(248, 250, 252)
+                lead_disp = (lead[:78] + "...") if len(lead) > 81 else lead
+                self.cell(col_w[0], 4.8, f" {lead_disp}", border="B", fill=fill_row)
+                self.cell(col_w[1], 4.8, f" {size}", border="B", fill=fill_row)
+                self.set_font("Helvetica", "B", 8)
+                self.cell(col_w[2], 4.8, str(qty), border="B", fill=fill_row, align="C")
+                self.set_font("Helvetica", "", 8)
+                self.ln()
+
+        self.ln(4)
+
     def draw_row_fixed(self, col_w, cell_texts, is_maintain_blue, job_url=None):
         self.set_font("Helvetica", "B", 8)
         lines_col0 = len(self.multi_cell(col_w[0], 4, cell_texts[0], split_only=True))
@@ -430,10 +489,13 @@ class CompactRunSheetFPDF(FPDF):
         # Col 2: Action
         self.set_xy(x_start + col_w[0] + col_w[1], y_start)
         self.set_font("Helvetica", "B", 8)
-        if is_maintain_blue:
-            self.set_text_color(29, 78, 216)
+        action_upper = cell_texts[2].strip().upper()
+        if action_upper == "REPLACE":
+            self.set_text_color(194, 65, 12)   # Burnt orange for Maintain Replacements
+        elif is_maintain_blue:
+            self.set_text_color(29, 78, 216)   # Blue for Max A0 Maintain
         else:
-            self.set_text_color(21, 128, 61)
+            self.set_text_color(21, 128, 61)   # Green for Install
         self.cell(col_w[2], 4.5, cell_texts[2], align="C")
 
         # Col 3: Size
@@ -523,9 +585,11 @@ class CompactRunSheetFPDF(FPDF):
         self.ln(2.5)
 
 
-def build_pdf_from_blocks(blocks, doc_title, enable_trello):
+def build_pdf_from_blocks(blocks, doc_title, enable_trello, include_summary=False):
     pdf = CompactRunSheetFPDF(doc_title)
     pdf.add_page()
+    if include_summary:
+        pdf.draw_washup_summary(blocks)
     for b in blocks:
         pdf.draw_site_block(
             b['site_header'],
@@ -649,7 +713,7 @@ if selected_task == "📋 Weekly Run Sheets":
 
                             sorted_blocks = sorted(blocks, key=lambda x: x['coding'])
                             doc_title = f"{pdf_file.name.replace('.pdf', '')} (Optimized Route)"
-                            pdf_bytes = build_pdf_from_blocks(sorted_blocks, doc_title, enable_trello_weekly)
+                            pdf_bytes = build_pdf_from_blocks(sorted_blocks, doc_title, enable_trello_weekly, include_summary=False)
 
                             zf.writestr(f"Optimized_{pdf_file.name}", pdf_bytes)
                             processed_count += 1
@@ -676,11 +740,11 @@ if selected_task == "📋 Weekly Run Sheets":
 # ==========================================
 else:
     st.markdown("## Step 3: Upload Files from Paste")
-    st.write("You need **two files** from Paste: the **Instructions PDF** and the **Fulfilment Report CSV**.")
+    st.write("Upload the **Instructions PDF** and **Fulfilment Report CSV**, plus the optional **Maintains Replacement PDF** if you have A0 replacements to merge in.")
 
-    col_u1, col_u2 = st.columns(2)
+    col_u1, col_u2, col_u3 = st.columns(3)
     with col_u1:
-        all_city_pdf = st.file_uploader("1. Upload Instructions PDF (All-City or Single Territory)", type=["pdf"], key="washup_pdf")
+        all_city_pdf = st.file_uploader("1. Instructions PDF (Required)", type=["pdf"], key="washup_pdf")
         show_paste_help(
             "Instructions PDF",
             "paste_pdf",
@@ -691,7 +755,7 @@ else:
             ]
         )
     with col_u2:
-        fulfilment_csv = st.file_uploader("2. Upload Fulfilment Report CSV", type=["csv"], key="washup_fulfilment")
+        fulfilment_csv = st.file_uploader("2. Fulfilment Report CSV (Required)", type=["csv"], key="washup_fulfilment")
         show_paste_help(
             "Fulfilment Report CSV",
             "paste_fulfilment",
@@ -699,6 +763,17 @@ else:
                 "Open **Paste** → **Reports** → **Fulfilment Report**.",
                 f"Filter by **{selected_city}** and the current week.",
                 "Export as CSV and upload it here."
+            ]
+        )
+    with col_u3:
+        maintains_pdf = st.file_uploader("3. Maintains Replacement PDF (Optional)", type=["pdf"], key="washup_maintains")
+        show_paste_help(
+            "Maintains Replacement PDF",
+            "paste_maintains",
+            [
+                "Open **Paste** → **Extra Instructions / Maintains**.",
+                f"Select **{selected_city}** for the current week.",
+                "Export as PDF and upload here (non-A0 posters are filtered out automatically)."
             ]
         )
 
@@ -730,7 +805,7 @@ else:
                 pdf_text = extract_pdf_text(all_city_pdf)
                 all_blocks = extract_site_blocks(pdf_text)
 
-                washup_blocks = []
+                washup_map = {}
                 total_weekly_posters = 0
                 total_washup_posters = 0
                 skipped_out_of_csv = 0
@@ -755,17 +830,67 @@ else:
                             unmapped_washup_sites.add(b['site_code'])
                         site_washup_posters = sum(safe_int(j['qty']) for j in unfulfilled_jobs)
                         total_washup_posters += site_washup_posters
-                        washup_blocks.append({
+                        site_key = b['site_code'].strip().upper()
+                        washup_map[site_key] = {
                             'site_code': b['site_code'],
                             'site_header': b['site_header'],
                             'sub_str': b['sub_str'],
-                            'jobs': unfulfilled_jobs,
+                            'jobs': list(unfulfilled_jobs),
                             'territory': terr,
                             'coding': coding,
                             'poster_count': site_washup_posters
-                        })
+                        }
 
-                washup_blocks.sort(key=lambda x: (x['territory'], x['coding']))
+                # Merge Optional Maintains Replacement PDF (A0 & Super A0 only)
+                maintains_added_posters = 0
+                maintains_ignored_non_a0 = 0
+                if maintains_pdf:
+                    maint_text = extract_pdf_text(maintains_pdf)
+                    maint_blocks = extract_site_blocks(maint_text)
+
+                    for mb in maint_blocks:
+                        terr, coding, is_matched = find_city_site_info(mb['site_code'], all_city_mapping)
+                        if only_csv_sites and not is_matched:
+                            skipped_out_of_csv += 1
+                            continue
+
+                        kept_maint_jobs = []
+                        for j in mb['jobs']:
+                            if is_a0_or_super_a0(j):
+                                j_copy = j.copy()
+                                j_copy['action'] = 'REPLACE'
+                                kept_maint_jobs.append(j_copy)
+                            else:
+                                maintains_ignored_non_a0 += 1
+
+                        if kept_maint_jobs:
+                            if not is_matched:
+                                unmapped_washup_sites.add(mb['site_code'])
+                            m_posters = sum(safe_int(j['qty']) for j in kept_maint_jobs)
+                            maintains_added_posters += m_posters
+                            total_washup_posters += m_posters
+
+                            site_key = mb['site_code'].strip().upper()
+                            if site_key in washup_map:
+                                washup_map[site_key]['jobs'].extend(kept_maint_jobs)
+                                washup_map[site_key]['poster_count'] += m_posters
+                            else:
+                                washup_map[site_key] = {
+                                    'site_code': mb['site_code'],
+                                    'site_header': mb['site_header'],
+                                    'sub_str': mb['sub_str'],
+                                    'jobs': kept_maint_jobs,
+                                    'territory': terr,
+                                    'coding': coding,
+                                    'poster_count': m_posters
+                                }
+
+                    st.info(
+                        f"🔄 **Maintains Merged:** Added **{maintains_added_posters}** A0 / Super A0 replacement poster(s). "
+                        f"Ignored **{maintains_ignored_non_a0}** non-A0 job(s)."
+                    )
+
+                washup_blocks = sorted(washup_map.values(), key=lambda x: (x['territory'], x['coding']))
 
                 if only_csv_sites and skipped_out_of_csv > 0:
                     st.info(f"🔎 Filtered to your active Route Plan: ignored **{skipped_out_of_csv}** site(s) from the PDF that were not in the route.")
@@ -839,7 +964,8 @@ else:
                                 pdf_bytes = build_pdf_from_blocks(
                                     final_blocks,
                                     f"Washup List - {base_name}",
-                                    enable_trello_washup
+                                    enable_trello_washup,
+                                    include_summary=True
                                 )
                                 st.download_button(
                                     label="📄 Download Combined Washup PDF",
@@ -880,7 +1006,8 @@ else:
                                         pdf_bytes = build_pdf_from_blocks(
                                             t_blocks,
                                             f"Washup List ({t}) - {base_name}",
-                                            enable_trello_washup
+                                            enable_trello_washup,
+                                            include_summary=True
                                         )
                                         zf.writestr(f"Washup_{safe_t}_{base_name}.pdf", pdf_bytes)
 
