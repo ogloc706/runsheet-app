@@ -239,7 +239,7 @@ def extract_site_blocks(pdf_text):
     """Parses raw PDF text into structured site dictionaries with parsed job lists."""
     lines = pdf_text.strip().split('\n')
     headers_found = []
-    line_start_site_pattern = re.compile(r'^(?:\|\s*)?\b((?:WLG|PB|AL|CHCK|CHC|AKK|AK)\d+[\d\.]*(?:\s*\([A-Za-z\s]+\))?)\s*-')
+line_start_site_pattern = re.compile(r'^(?:\|\s*)?\b((?:WLG|PB|AL|CHCK|CHC|AKK|AK)\d+[\d\.]*(?:\s*\([^)]+\))*)\s*-')
     job_id_pattern = re.compile(r'^[QIqi]?[A-Z]{2,4}\d{5,8}')
 
     for i, line in enumerate(lines):
