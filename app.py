@@ -233,7 +233,7 @@ def parse_job_block(lines):
 
     return {
         'job_id': clean_id,
-        'title': " ".join(title_parts),
+        'title': " ".join(title_parts).strip(),
         'media': media,
         'note': " | ".join(notes),
         'action': action,
@@ -807,7 +807,6 @@ else:
 
                 washup_map = {}
                 total_weekly_posters = 0
-                total_washup_posters = 0
                 skipped_out_of_csv = 0
                 unmapped_washup_sites = set()
 
@@ -829,7 +828,6 @@ else:
                         if not is_matched:
                             unmapped_washup_sites.add(b['site_code'])
                         site_washup_posters = sum(safe_int(j['qty']) for j in unfulfilled_jobs)
-                        total_washup_posters += site_washup_posters
                         site_key = b['site_code'].strip().upper()
                         washup_map[site_key] = {
                             'site_code': b['site_code'],
@@ -868,7 +866,6 @@ else:
                                 unmapped_washup_sites.add(mb['site_code'])
                             m_posters = sum(safe_int(j['qty']) for j in kept_maint_jobs)
                             maintains_added_posters += m_posters
-                            total_washup_posters += m_posters
 
                             site_key = mb['site_code'].strip().upper()
                             if site_key in washup_map:
@@ -890,7 +887,7 @@ else:
                         f"Ignored **{maintains_ignored_non_a0}** non-A0 job(s)."
                     )
 
-                washup_blocks = sorted(washup_map.values(), key=lambda x: (x['territory'], x['coding']))
+                raw_washup_blocks = sorted(washup_map.values(), key=lambda x: (x['territory'], x['coding']))
 
                 if only_csv_sites and skipped_out_of_csv > 0:
                     st.info(f"🔎 Filtered to your active Route Plan: ignored **{skipped_out_of_csv}** site(s) from the PDF that were not in the route.")
@@ -902,11 +899,91 @@ else:
                     )
 
                 st.divider()
+                st.markdown("## Step 4: Review Insights, Reorder & Export")
+
+                # ------------------------------------------
+                # OPTIONAL: LATE ARRIVALS / SPLIT BY CAMPAIGN
+                # ------------------------------------------
+                washup_blocks = raw_washup_blocks
+                filter_mode_tag = "all"
+                pdf_title_tag = ""
+                file_name_tag = ""
+                campaign_filter_active = False
+
+                if raw_washup_blocks:
+                    camp_stats = {}
+                    for wb in raw_washup_blocks:
+                        for j in wb['jobs']:
+                            c_title = j['title'].strip() or "Unnamed Campaign"
+                            c_size = j['size'].strip()
+                            if c_title not in camp_stats:
+                                camp_stats[c_title] = {'qty': 0, 'sizes': set()}
+                            camp_stats[c_title]['qty'] += safe_int(j['qty'])
+                            if c_size:
+                                camp_stats[c_title]['sizes'].add(c_size)
+
+                    sorted_camps = sorted(camp_stats.items(), key=lambda x: (-x[1]['qty'], x[0].lower()))
+                    label_to_title = {}
+                    campaign_options = []
+                    for c_title, info in sorted_camps:
+                        sizes_str = ", ".join(sorted(info['sizes']))
+                        lbl = f"{c_title} ({info['qty']} posters — {sizes_str})" if sizes_str else f"{c_title} ({info['qty']} posters)"
+                        label_to_title[lbl] = c_title
+                        campaign_options.append(lbl)
+
+                    with st.expander("🕒 Late Arrivals / Split by Campaign (Optional)", expanded=False):
+                        st.caption("Use this when late-arriving campaigns need to be run separately from the rest of the washup.")
+                        selected_camp_labels = st.multiselect(
+                            "Select late-arriving campaign(s):",
+                            options=campaign_options,
+                            key="washup_late_campaigns"
+                        )
+                        filter_mode = st.radio(
+                            "How should the selected campaign(s) be handled?",
+                            [
+                                "Exclude selected campaigns (Part 1 — Standard Washup)",
+                                "Only include selected campaigns (Part 2 — Late Arrivals)"
+                            ],
+                            horizontal=True,
+                            key="washup_campaign_filter_mode"
+                        )
+
+                    if selected_camp_labels:
+                        campaign_filter_active = True
+                        selected_titles = {label_to_title[lbl] for lbl in selected_camp_labels}
+                        is_exclude = filter_mode.startswith("Exclude")
+
+                        filtered_blocks = []
+                        for wb in raw_washup_blocks:
+                            if is_exclude:
+                                kept_jobs = [j for j in wb['jobs'] if (j['title'].strip() or "Unnamed Campaign") not in selected_titles]
+                            else:
+                                kept_jobs = [j for j in wb['jobs'] if (j['title'].strip() or "Unnamed Campaign") in selected_titles]
+
+                            if kept_jobs:
+                                wb_copy = wb.copy()
+                                wb_copy['jobs'] = kept_jobs
+                                wb_copy['poster_count'] = sum(safe_int(j['qty']) for j in kept_jobs)
+                                filtered_blocks.append(wb_copy)
+
+                        washup_blocks = filtered_blocks
+
+                        if is_exclude:
+                            filter_mode_tag = "std"
+                            pdf_title_tag = " [Standard Washup]"
+                            file_name_tag = "Standard_"
+                            st.info(f"🕒 **Part 1 — Standard Washup Active:** Excluding **{len(selected_titles)}** selected late campaign(s).")
+                        else:
+                            filter_mode_tag = "late"
+                            pdf_title_tag = " [Late Arrivals]"
+                            file_name_tag = "LateArrivals_"
+                            st.info(f"🕒 **Part 2 — Late Arrivals Active:** Showing **ONLY** the **{len(selected_titles)}** selected campaign(s).")
+
+                total_washup_posters = sum(wb['poster_count'] for wb in washup_blocks)
 
                 # ------------------------------------------
                 # WASHUP INSIGHTS DASHBOARD
                 # ------------------------------------------
-                st.markdown("## Step 4: Review Insights, Reorder & Export")
                 st.markdown("### 📊 Washup Insights")
                 washup_pct = (total_washup_posters / total_weekly_posters * 100) if total_weekly_posters > 0 else 0.0
 
@@ -941,7 +1018,7 @@ else:
                         "Choose Single Combined Run (1 installer) or Split by Territory (2+ installers):",
                         ["Single Combined Run (1 Installer)", "Split by Territory (2+ Installers)"],
                         horizontal=True,
-                        key="washup_run_mode"
+                        key=f"washup_run_mode_{filter_mode_tag}"
                     )
 
                     base_name = all_city_pdf.name.replace(".pdf", "")
@@ -951,26 +1028,26 @@ else:
                     if run_mode.startswith("Single"):
                         final_blocks = render_reorder_and_editor(
                             washup_blocks,
-                            key_prefix="combined",
+                            key_prefix=f"combined_{filter_mode_tag}",
                             show_territory_col=True
                         )
 
-                        enable_trello_washup = st.checkbox("Enable Trello Search Links for Placement Guides", key="trello_washup_single")
+                        enable_trello_washup = st.checkbox("Enable Trello Search Links for Placement Guides", key=f"trello_washup_single_{filter_mode_tag}")
 
-                        if st.button("🧹 Generate Combined Washup PDF", type="primary", key="btn_washup_single"):
+                        if st.button("🧹 Generate Combined Washup PDF", type="primary", key=f"btn_washup_single_{filter_mode_tag}"):
                             if not final_blocks:
                                 st.warning("No sites selected. Please check at least one site.")
                             else:
                                 pdf_bytes = build_pdf_from_blocks(
                                     final_blocks,
-                                    f"Washup List - {base_name}",
+                                    f"Washup List{pdf_title_tag} - {base_name}",
                                     enable_trello_washup,
                                     include_summary=True
                                 )
                                 st.download_button(
                                     label="📄 Download Combined Washup PDF",
                                     data=pdf_bytes,
-                                    file_name=f"Washup_{base_name}.pdf",
+                                    file_name=f"Washup_{file_name_tag}{base_name}.pdf",
                                     mime="application/pdf"
                                 )
                     else:
@@ -988,13 +1065,13 @@ else:
                                 safe_key = re.sub(r'[^A-Za-z0-9_]', '_', t)
                                 territory_final_blocks[t] = render_reorder_and_editor(
                                     t_blocks,
-                                    key_prefix=f"terr_{safe_key}",
+                                    key_prefix=f"terr_{safe_key}_{filter_mode_tag}",
                                     show_territory_col=False
                                 )
 
-                        enable_trello_washup = st.checkbox("Enable Trello Search Links for Placement Guides", key="trello_washup_split")
+                        enable_trello_washup = st.checkbox("Enable Trello Search Links for Placement Guides", key=f"trello_washup_split_{filter_mode_tag}")
 
-                        if st.button("🧹 Generate Split Washup PDFs (.zip)", type="primary", key="btn_washup_split"):
+                        if st.button("🧹 Generate Split Washup PDFs (.zip)", type="primary", key=f"btn_washup_split_{filter_mode_tag}"):
                             non_empty = {t: blks for t, blks in territory_final_blocks.items() if blks}
                             if not non_empty:
                                 st.warning("No sites selected across any territory.")
@@ -1005,20 +1082,23 @@ else:
                                         safe_t = re.sub(r'[^A-Za-z0-9_-]', '_', t)
                                         pdf_bytes = build_pdf_from_blocks(
                                             t_blocks,
-                                            f"Washup List ({t}) - {base_name}",
+                                            f"Washup List{pdf_title_tag} ({t}) - {base_name}",
                                             enable_trello_washup,
                                             include_summary=True
                                         )
-                                        zf.writestr(f"Washup_{safe_t}_{base_name}.pdf", pdf_bytes)
+                                        zf.writestr(f"Washup_{file_name_tag}{safe_t}_{base_name}.pdf", pdf_bytes)
 
                                 st.download_button(
                                     label="📦 Download Split Washup PDFs (.zip)",
                                     data=zip_buf.getvalue(),
-                                    file_name=f"Washup_Split_{base_name}.zip",
+                                    file_name=f"Washup_{file_name_tag}Split_{base_name}.zip",
                                     mime="application/zip"
                                 )
                 else:
-                    st.info("🎉 100% of scheduled posters are already fulfilled—no washup needed!")
+                    if campaign_filter_active:
+                        st.info("ℹ️ No posters remain after applying your campaign filter. Adjust your selection above to include jobs.")
+                    else:
+                        st.info("🎉 100% of scheduled posters are already fulfilled—no washup needed!")
 
         except Exception as e:
             st.error(f"❌ Error building washup list: {str(e)}")
